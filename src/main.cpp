@@ -896,6 +896,7 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
 
         LoadConfig(dir);
 
+        /* Script API disabled for 2.51 (outdated RED4ext.SDK hash 4201325776)
         RED4ext::CRTTISystem::Get()->AddPostRegisterCallback(&RegisterScriptApi);
         {
             wchar_t scripts[MAX_PATH]{};
@@ -907,6 +908,7 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
                                     scripts);
             }
         }
+        */
 
         if (!g_cfgEnabled)
         {
