@@ -1,73 +1,5 @@
 /*
- * MixedInputFix - RED4ext plugin
- *
- * Works around the Cyberpunk 2077 2.11+ freeze and input-hint flicker with
- * mixed controls (gamepad + real/emulated mouse, e.g. Steam Controller /
- * Steam Deck / gyro aim). The UI's notion of the "current input device" is
- * pinned to the device of your choice (see Modes below). The raw input
- * layer is never touched - mouse, cursor and all input handling keep
- * working normally.
- *
- * Three cooperating layers (full reverse-engineering record: ../RE-notes.md):
- *
- *  1. Writer suppression (the core fix): the ink UI device field
- *     [[InkSystem]+0x210]+0x1E0 has a single steady-state writer (InkSystem
- *     method, hash 3719303744). The hook derives the would-be value exactly
- *     like the writer does (provider vcall) and skips the writer entirely
- *     when it would switch the field off the pinned device: no field
- *     write, no listener broadcasts, no hint churn. This removes the per-
- *     event UI work whose accumulation caused the 20-60 min freeze.
- *
- *  2. Script-side stickiness: redscript reads the device through the
- *     virtual natives GameObject::PlayerLastUsedKBM/Pad/PS5Pad. All script
- *     calls funnel through their registered native handlers (hashes
- *     1037639234 / 1291656829 / 2647269205); the hooks force the returned
- *     bools to answers consistent with the pinned device (per-mode values
- *     in ScriptDesired()). This fixes the contextual HUD hint widget
- *     flickering between its KBM/pad layouts, and keeps every script
- *     device check coherent.
- *
- *  3. Fallback latch (watchdog): hooks on the hint icon refresh (hash
- *     4042789608) and inkSystem::ProcessInputEvents (hash 673454961)
- *     restore the pinned value if anything else ever appears in the field
- *     anyway (e.g. written by session-init code outside the hooked
- *     writer). Restores are logged as warnings: any of them during normal
- *     play means a game patch introduced a new writer path. If the writer
- *     hook ever fails to attach, this latch alone still provides the
- *     proven v0.6-level fix.
- *
- * Modes (MixedInputFix.ini "mode"): "controller" (default) pins the UI to
- * the gamepad as described above - vanilla until the first gamepad input.
- * "kbm" is the mirror image for players whose primary is keyboard/mouse
- * with auxiliary analog inputs (e.g. movement on a stick): switches *to*
- * gamepad are suppressed instead, and the script natives answer
- * keyboard/mouse; active from boot since KBD_MOUSE is the field's boot
- * state. Both modes pin the field to a constant, so both remove the
- * flip churn that causes the freeze. "inhibited" pins nothing (vanilla
- * behaviour) while the plugin keeps observing.
- *
- * Runtime mode switching: optional redscript mods can change the mode
- * through the script API in scripts/MixedInputFix.Global.reds (e.g. inhibit in
- * photo mode, controller in vehicles). The ini mode is only the initial one
- * and is restored whenever the player detaches (session end/load). A newly
- * set mode stays disengaged - vanilla - until the writer lets one real
- * input of the target device through, so every switch is a normal game
- * transition with its broadcasts, never a silent field write. Controller
- * mode at boot is the same rule: vanilla until the first gamepad input.
- *
- * Game builds: the hooks resolve through RED4ext's address library and are
- * patch-stable, but the struct offsets are not. The plugin reads the game
- * executable's file version and picks its offsets from the kBindings table.
- * An unlisted build falls back to the newest known row and verifies it at
- * runtime before changing anything; if that fails, the offset-dependent
- * layers stay off rather than write to a wrong address.
- *
- * Optional config: MixedInputFix.ini next to the DLL ("enabled", "mode",
- * "verbose").
- * Opt-in diagnostic: an empty file MixedInputFix.diag next to the DLL arms
- * a hardware write-watchpoint that logs the field's writer RIPs - the
- * re-porting tool for new game patches (see README.md and RE-notes.md,
- * "Porting to a new game patch"; struct offsets below are 2.31).
+ * MixedInputFix - RED4ext plugin (temporary 2.51 build without writer hook)
  */
 
 #include <RED4ext/RED4ext.hpp>
@@ -86,8 +18,7 @@
 #include <cstring>
 
 #include <Windows.h>
-#include <winver.h> // VS_FIXEDFILEINFO / GetFileVersionInfo (not pulled in by
-                    // Windows.h under WIN32_LEAN_AND_MEAN)
+#include <winver.h>
 
 namespace
 {
@@ -97,27 +28,15 @@ namespace
 constexpr std::uint8_t VerMajor = 1;
 constexpr std::uint16_t VerMinor = 1;
 constexpr std::uint32_t VerPatch = 0;
-constexpr const char* VersionStr = "1.1.0";
+constexpr const char* VersionStr = "1.1.0-2.51";
 
 // ---------------------------------------------------------------------------
 // Game binding: address-library hashes and struct offsets.
-//
-// The hashes are shared by every game build - the address library maps them to
-// the right address per patch, which is what makes the hooks patch-stable.
-// Only the struct offsets move, so supporting a new build is one row in
-// kBindings below (re-derivation procedure in RE-notes.md, "Porting to a new
-// game patch").
-//
-// On a build that is not in the table the newest row is used as a fallback and
-// verified at runtime before anything is suppressed or written - see
-// BindingCheck. Most hotfixes do not move these structs, so the fallback
-// usually just works; when it does not, the offset-dependent layers stay off
-// instead of writing to a wrong address.
 // ---------------------------------------------------------------------------
 constexpr std::uint32_t InkSystemInstance_Hash = 2635337807u;    // &InkSystem*
 constexpr std::uint32_t HintRefresh_Hash = 4042789608u;          // 2.31: 0x1404a3090
 constexpr std::uint32_t ProcessInputEvents_Hash = 673454961u;    // 2.31: 0x14039bb18
-constexpr std::uint32_t DeviceWriter_Hash = 3719303744u;         // 2.31: 0x140269954
+constexpr std::uint32_t DeviceWriter_Hash = 3719303744u;         // missing in 2.51
 constexpr std::uint32_t LastUsedKBMThunk_Hash = 1037639234u;     // 2.31: 0x1404d70e8
 constexpr std::uint32_t LastUsedPadThunk_Hash = 1291656829u;     // 2.31: 0x14188e878
 constexpr std::uint32_t LastUsedPS5PadThunk_Hash = 2647269205u;  // 2.31: 0x141cad8d0
@@ -132,18 +51,13 @@ struct GameBinding
     std::size_t vtblGetDeviceValue; // provider vfunc: current EInputDevice
 };
 
-// One row per supported build, newest LAST (the last row is also the fallback
-// for unlisted builds). Not constexpr: RED4EXT_V1_RUNTIME_VERSION_* expand to
-// CreateFileVer() calls, so this is dynamically initialised at DLL load, well
-// before Main() runs.
 const GameBinding kBindings[] = {
     {RED4EXT_V1_RUNTIME_VERSION_2_31, "2.31", 0x210, 0x1E0, 0x300, 0x218},
     {RED4EXT_V1_RUNTIME_VERSION_2_50, "2.5", 0x210, 0x1F8, 0x300, 0x228},
+    {{3, 0, 88, 65183}, "2.51", 0x210, 0x1F8, 0x300, 0x228},
 };
 constexpr std::size_t BindingCount = sizeof(kBindings) / sizeof(kBindings[0]);
 
-// Offsets actually in use; filled in from the selected binding in Main()
-// before any hook is attached.
 const GameBinding* g_binding = nullptr;
 bool g_bindingExact = false;
 std::size_t g_offHintManager = 0;
@@ -151,13 +65,8 @@ std::size_t g_offHintDevice = 0;
 std::size_t g_offDeviceProvider = 0;
 std::size_t g_vtblGetDeviceValue = 0;
 
-// input::EInputDevice (RED4ext.SDK Generated/input/EInputDevice.hpp)
 constexpr std::uint32_t EInputDevice_KBD_MOUSE = 1;
-// PS5 pad. The game's own PlayerLastUsedPS5Pad handler is exactly
-// `GetLastUsedDevice() == 9`, which the PS5Pad hook mirrors.
 constexpr std::uint32_t EInputDevice_PROSPERO = 9;
-// Highest PC pad. 2.5 added NINTENDO_TOUCH = 10 (EID_COUNT 10 -> 11), a
-// Switch 2 device that never occurs on PC, so it stays outside the pad range.
 constexpr std::uint32_t EInputDevice_Max = 9;
 
 // ---------------------------------------------------------------------------
@@ -166,7 +75,6 @@ constexpr std::uint32_t EInputDevice_Max = 9;
 using HintRefresh_t = void (*)(void* aController);
 using ProcessInputEvents_t = void (*)(void* aInkSystem, std::uint64_t aArg2, void* aBuffer);
 using DeviceWriter_t = void (*)(void* aInkSystem);
-// Registered native function handler: (context, stack frame, out value, rtti type)
 using NativeHandler_t = void (*)(void* aContext, void* aFrame, void* aRet, std::int64_t aRtti);
 
 HintRefresh_t g_refreshOriginal = nullptr;
@@ -187,12 +95,12 @@ void* g_lastPadTarget = nullptr;
 NativeHandler_t g_lastPS5PadOriginal = nullptr;
 void* g_lastPS5PadTarget = nullptr;
 
-void** g_inkSystemPtr = nullptr; // address of the singleton pointer
+void** g_inkSystemPtr = nullptr;
 
 RED4ext::v1::PluginHandle g_handle = nullptr;
 const RED4ext::v1::Sdk* g_sdk = nullptr;
 
-std::atomic<std::uint32_t> g_lastPadDevice{0}; // 0 = none seen yet
+std::atomic<std::uint32_t> g_lastPadDevice{0};
 std::atomic<bool> g_padAnnounced{false};
 std::atomic<std::uint32_t> g_writerLastVal{0xFFFFFFFFu};
 std::atomic<std::uint64_t> g_writerTransitions{0};
@@ -201,15 +109,13 @@ std::atomic<std::uint64_t> g_restores{0};
 std::atomic<std::uint64_t> g_kbmOverrides{0};
 std::atomic<std::uint64_t> g_padOverrides{0};
 std::atomic<std::uint64_t> g_ps5PadOverrides{0};
-std::atomic<DWORD> g_writerThread{0}; // thread the game runs the writer on
+std::atomic<DWORD> g_writerThread{0};
 
-// Offset trust state. Stays Trusted for a build that is in kBindings, so the
-// exact-match path behaves exactly as it did before this was introduced.
 enum class BindingCheck
 {
-    Trusted,  // offsets confirmed: exact table match, or fallback that passed
-    Sampling, // fallback offsets under test - nothing suppressed or written yet
-    Failed,   // fallback offsets look wrong - offset-dependent layers disabled
+    Trusted,
+    Sampling,
+    Failed,
 };
 std::atomic<BindingCheck> g_bindingCheck{BindingCheck::Trusted};
 std::atomic<int> g_bindingSamples{0};
@@ -220,12 +126,11 @@ constexpr int BindingSamplesNeeded = 10;
 // ---------------------------------------------------------------------------
 // Config: MixedInputFix.ini next to the DLL (missing file = defaults)
 // ---------------------------------------------------------------------------
-// Values are part of the script API (MixedInputFixMode in MixedInputFix.Global.reds).
 enum class StickyMode : std::uint8_t
 {
-    Inhibited = 0,  // pin nothing - vanilla behaviour, observation only
-    Controller = 1, // pin UI to the last used gamepad
-    KBM = 2,        // pin UI to keyboard/mouse
+    Inhibited = 0,
+    Controller = 1,
+    KBM = 2,
 };
 
 const char* ModeName(StickyMode aMode)
@@ -235,7 +140,7 @@ const char* ModeName(StickyMode aMode)
 }
 
 bool g_cfgEnabled = true;
-StickyMode g_cfgMode = StickyMode::Controller; // initial mode, and ResetMode() target
+StickyMode g_cfgMode = StickyMode::Controller;
 bool g_cfgVerbose = false;
 
 bool ParseBool(const char* aValue, bool aDefault)
@@ -270,7 +175,7 @@ void LoadConfig(const wchar_t* aDir)
         if (sscanf_s(line, " %63[A-Za-z_] = %63[A-Za-z0-9]", key, static_cast<unsigned>(sizeof(key)), value,
                      static_cast<unsigned>(sizeof(value))) != 2)
         {
-            continue; // comments, sections, blanks
+            continue;
         }
         if (_stricmp(key, "enabled") == 0)
         {
@@ -291,7 +196,6 @@ void LoadConfig(const wchar_t* aDir)
             {
                 g_cfgMode = StickyMode::Inhibited;
             }
-            // unknown value: keep default
         }
         else if (_stricmp(key, "verbose") == 0)
         {
@@ -302,13 +206,7 @@ void LoadConfig(const wchar_t* aDir)
 }
 
 // ---------------------------------------------------------------------------
-// Game build detection.
-// RED4ext keys its own RED4EXT_V1_RUNTIME_VERSION_* constants on the game
-// executable's *file* version, which - unlike the product version handed to us
-// in Sdk::runtime - also distinguishes hotfixes (1.50, 1.50 HF1 and 1.50 HF2
-// share a product version but differ in the revision field). The executable is
-// found via the OS, not a hardcoded path, so this works on any store and any
-// install location.
+// Game build detection
 // ---------------------------------------------------------------------------
 bool GetGameFileVersion(RED4ext::v1::FileVer& aOut)
 {
@@ -342,9 +240,7 @@ bool GetGameFileVersion(RED4ext::v1::FileVer& aOut)
 }
 
 // ---------------------------------------------------------------------------
-// Guarded memory access. NOTE: the game's CrashReporter reacts to
-// first-chance access violations, so these guards only cover races on
-// pointer chains the game itself uses - never probe untrusted addresses.
+// Guarded memory access
 // ---------------------------------------------------------------------------
 bool SafeReadPtr(const void* aAddr, void** aOut)
 {
@@ -385,25 +281,17 @@ bool SafeWriteU32(void* aAddr, std::uint32_t aVal)
     }
 }
 
-// Sanity filters for pointers read out of a struct whose layout is not
-// confirmed for this game build. A wrong offset typically yields a small
-// integer, a float bit pattern or an unaligned value - all rejected here
-// before anything is dereferenced. Only used on the fallback path.
 bool PlausibleAddress(const void* aPtr)
 {
     const auto value = reinterpret_cast<std::uintptr_t>(aPtr);
     return value >= 0x10000 && value < 0x7FFFFFFFFFFFull;
 }
 
-// As above, plus 8-byte alignment (object and vtable pointers). Deliberately
-// not applied to function pointers, which carry no such guarantee.
 bool PlausiblePointer(const void* aPtr)
 {
     return PlausibleAddress(aPtr) && (reinterpret_cast<std::uintptr_t>(aPtr) & 7) == 0;
 }
 
-// Unified cadence for repeating-event logs: the first LogHead occurrences,
-// then every LogEvery-th. Totals always appear in the session summary.
 constexpr std::uint64_t LogHead = 20;
 constexpr std::uint64_t LogEvery = 1000;
 
@@ -412,8 +300,6 @@ bool ShouldLog(std::uint64_t aCount)
     return aCount <= LogHead || aCount % LogEvery == 0;
 }
 
-// Remember the last gamepad-family device (in every mode, so a later switch
-// to controller mode knows it); announce the first sighting.
 void NotePadDevice(std::uint32_t aDevice)
 {
     g_lastPadDevice.store(aDevice);
@@ -424,14 +310,7 @@ void NotePadDevice(std::uint32_t aDevice)
 }
 
 // ---------------------------------------------------------------------------
-// Runtime mode. Starts at the ini mode; the script API can change it. The
-// mode and its "engaged" flag share one atomic: a mode change always lands
-// disengaged, and engaging is a compare-exchange against the disengaged
-// state, so a hook engaging the old mode can never race past a concurrent
-// switch from the script thread.
-// Engaged = the field has been seen at the mode's pinned device, so pinning
-// it there starts from a state the game itself broadcast. Until then all
-// three layers behave as vanilla. Inhibited never engages.
+// Runtime mode
 // ---------------------------------------------------------------------------
 constexpr std::uint8_t ModeEngagedBit = 0x80;
 std::atomic<std::uint8_t> g_modeState{0};
@@ -453,7 +332,7 @@ void SetMode(StickyMode aMode, const char* aSource)
     const auto prev = LoadMode().mode;
     if (prev == aMode)
     {
-        return; // unchanged: keep the engaged state
+        return;
     }
     g_modeState.store(static_cast<std::uint8_t>(aMode));
     g_sdk->logger->InfoF(g_handle, "mode %s -> %s (%s)", ModeName(prev), ModeName(aMode), aSource);
@@ -464,8 +343,6 @@ bool IsPad(std::uint32_t aDevice)
     return aDevice > EInputDevice_KBD_MOUSE && aDevice <= EInputDevice_Max;
 }
 
-// The device a mode pins the UI to, and the one it keeps out. Inhibited has
-// neither, so it never engages and never suppresses.
 bool IsPinnedDevice(StickyMode aMode, std::uint32_t aDevice)
 {
     return aMode == StickyMode::Controller ? IsPad(aDevice)
@@ -478,7 +355,6 @@ bool IsOpposingDevice(StickyMode aMode, std::uint32_t aDevice)
                                            : aMode == StickyMode::KBM && IsPad(aDevice);
 }
 
-// Called by the hooks when they observe the pinned device of a disengaged mode.
 void EngageMode(StickyMode aMode, std::uint32_t aDevice)
 {
     auto expected = static_cast<std::uint8_t>(aMode);
@@ -491,12 +367,6 @@ void EngageMode(StickyMode aMode, std::uint32_t aDevice)
 
 // ---------------------------------------------------------------------------
 // Opt-in diagnostic: hardware watchpoint to find the field's writer.
-// Enabled when a file named "MixedInputFix.diag" exists next to the DLL.
-// Arms a write watchpoint (DR0) on the hint device field on every thread that
-// runs one of our hooks; a vectored exception handler records the RIP of each
-// write (data breakpoints report the instruction AFTER the write). Our own
-// latch writes are filtered out. Results are logged from the normal hook path.
-// This is the re-porting tool for new game patches - see README.md.
 // ---------------------------------------------------------------------------
 bool g_diagEnabled = false;
 std::uintptr_t g_ownBase = 0;
@@ -522,11 +392,11 @@ LONG CALLBACK WatchpointVeh(PEXCEPTION_POINTERS aInfo)
         return EXCEPTION_CONTINUE_SEARCH;
     }
     auto* ctx = aInfo->ContextRecord;
-    if (!(ctx->Dr6 & 0x1)) // not our DR0 data breakpoint
+    if (!(ctx->Dr6 & 0x1))
     {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    ctx->Dr6 &= ~std::uint64_t{0x1}; // clear only our B0 status bit
+    ctx->Dr6 &= ~std::uint64_t{0x1};
 
     const auto rip = reinterpret_cast<std::uintptr_t>(aInfo->ExceptionRecord->ExceptionAddress);
     const bool ours = rip >= g_ownBase && rip < g_ownEnd;
@@ -546,7 +416,7 @@ LONG CALLBACK WatchpointVeh(PEXCEPTION_POINTERS aInfo)
 
     if (++g_watchEvents >= WatchEventCap)
     {
-        ctx->Dr7 &= ~std::uint64_t{0xF0003}; // disarm on this thread
+        ctx->Dr7 &= ~std::uint64_t{0xF0003};
     }
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -568,10 +438,10 @@ void ArmWatchpointOnCurrentThread()
     if (GetThreadContext(GetCurrentThread(), &ctx))
     {
         ctx.Dr0 = addr;
-        ctx.Dr7 = (ctx.Dr7 & ~std::uint64_t{0xF0003}) // clear L0/G0 + R/W0 + LEN0
-                  | 0x1                                // L0: local enable
-                  | (std::uint64_t{0b01} << 16)        // R/W0: break on write
-                  | (std::uint64_t{0b11} << 18);       // LEN0: 4 bytes
+        ctx.Dr7 = (ctx.Dr7 & ~std::uint64_t{0xF0003})
+                  | 0x1
+                  | (std::uint64_t{0b01} << 16)
+                  | (std::uint64_t{0b11} << 18);
         if (SetThreadContext(GetCurrentThread(), &ctx))
         {
             armed = true;
@@ -596,13 +466,9 @@ void ReportWriterHits()
 }
 
 // ---------------------------------------------------------------------------
-// Fallback binding validation (unrecognised game build only).
-// The writer exists to keep the hint device field equal to what the provider
-// getter returns, so the two chains can be checked against each other while
-// the writer runs untouched. Sampling happens in pass-through: nothing is
-// suppressed, latched or written until the offsets check out.
+// Fallback binding validation
 // ---------------------------------------------------------------------------
-std::uint32_t* HintDeviceField(); // Layer 3
+std::uint32_t* HintDeviceField();
 
 void SampleBinding(std::uint32_t aGetterValue)
 {
@@ -632,13 +498,9 @@ void SampleBinding(std::uint32_t aGetterValue)
 
     if (++g_bindingSamples != BindingSamplesNeeded)
     {
-        return; // still sampling, or the verdict is already in
+        return;
     }
 
-    // Pass = every sample had both chains inside the enum range, and at least
-    // one saw them agree (proving the two offsets describe the same logical
-    // value). Not every sample has to agree: the writer has an early-out
-    // branch that leaves the field untouched for some device types.
     const auto inRangeTotal = g_bindingInRange.load();
     const auto matchTotal = g_bindingMatches.load();
     const bool ok = inRangeTotal == BindingSamplesNeeded && matchTotal > 0;
@@ -660,13 +522,7 @@ void SampleBinding(std::uint32_t aGetterValue)
 }
 
 // ---------------------------------------------------------------------------
-// Layer 1: writer suppression.
-// Hook on the single steady-state writer of [[InkSystem]+0x210]+0x1E0
-// (InkSystem method, 2.31: 0x140269954). Mirrors the writer's own value
-// derivation (the vcall target is a verified pure getter - RE-notes.md),
-// then either passes through or skips the whole function (a would-be switch
-// off the pinned device): no field write, no id/value broadcasts, no hint
-// churn.
+// Layer 1: writer suppression
 // ---------------------------------------------------------------------------
 void DeviceWriter_Detour(void* aInkSystem)
 {
@@ -674,7 +530,7 @@ void DeviceWriter_Detour(void* aInkSystem)
     const auto check = g_bindingCheck.load(std::memory_order_relaxed);
     if (check == BindingCheck::Failed)
     {
-        g_writerOriginal(aInkSystem); // offsets rejected: stay out of the way
+        g_writerOriginal(aInkSystem);
         return;
     }
     const bool unverified = check != BindingCheck::Trusted;
@@ -701,7 +557,6 @@ void DeviceWriter_Detour(void* aInkSystem)
 
     if (unverified)
     {
-        // Offsets not confirmed for this build: run vanilla and measure.
         g_writerOriginal(aInkSystem);
         SampleBinding(newVal);
         return;
@@ -726,8 +581,6 @@ void DeviceWriter_Detour(void* aInkSystem)
         NotePadDevice(newVal);
     }
 
-    // A disengaged mode engages on its pinned device, which then passes
-    // through as a normal transition (write + broadcasts).
     const auto state = LoadMode();
     if (!state.engaged)
     {
@@ -751,11 +604,7 @@ void DeviceWriter_Detour(void* aInkSystem)
 }
 
 // ---------------------------------------------------------------------------
-// Layer 2: script-side stickiness.
-// Hooks on the registered native handlers of GameObject::PlayerLastUsedKBM /
-// Pad / PS5Pad (all redscript calls funnel through them; native engine code
-// does not use them). Each runs the original, then forces the returned bool
-// to the pinned-device answer while overrides are engaged (ScriptDesired).
+// Layer 2: script-side stickiness
 // ---------------------------------------------------------------------------
 void ForceBoolResult(void* aRet, std::uint8_t aDesired, std::atomic<std::uint64_t>& aCounter, const char* aName)
 {
@@ -768,8 +617,6 @@ void ForceBoolResult(void* aRet, std::uint8_t aDesired, std::atomic<std::uint64_
     }
 }
 
-// Overrides follow the engaged mode, so scripts never disagree with the UI
-// field. Returns false when the natives should stay vanilla.
 bool ScriptDesired(std::uint8_t& aKBM, std::uint8_t& aPad, std::uint8_t& aPS5)
 {
     const auto state = LoadMode();
@@ -818,15 +665,8 @@ void LastUsedPS5Pad_Detour(void* aContext, void* aFrame, void* aRet, std::int64_
 }
 
 // ---------------------------------------------------------------------------
-// Layer 3: fallback latch (watchdog).
-// Observes the device field before every hint icon resolution and once per
-// UI input pump. Remembers gamepad values, engages a mode whose pinned device
-// the field already shows, and restores the pinned value if the field ever
-// leaves it (only possible via writes outside the suppressed writer, e.g.
-// session-init code). Also hosts the opt-in watchpoint diagnostic.
+// Layer 3: fallback latch (watchdog)
 // ---------------------------------------------------------------------------
-
-// Returns the address of the device field, or nullptr if the chain is not up.
 std::uint32_t* HintDeviceField()
 {
     if (!g_inkSystemPtr)
@@ -840,7 +680,7 @@ std::uint32_t* HintDeviceField()
     }
     void* manager = nullptr;
     if (!SafeReadPtr(reinterpret_cast<const std::uint8_t*>(inkSystem) + g_offHintManager, &manager) || !manager ||
-        (g_bindingCheck.load(std::memory_order_relaxed) != BindingCheck::Trusted && !PlausiblePointer(manager)))
+        !PlausiblePointer(manager))
     {
         return nullptr;
     }
@@ -851,7 +691,7 @@ void LatchDevice(const char* aWhere)
 {
     if (g_bindingCheck.load(std::memory_order_relaxed) != BindingCheck::Trusted)
     {
-        return; // offsets unconfirmed for this build: never write, never arm diag
+        return;
     }
 
     auto* field = HintDeviceField();
@@ -878,8 +718,6 @@ void LatchDevice(const char* aWhere)
         NotePadDevice(device);
     }
 
-    // Field already at a disengaged mode's pinned device: engage without a
-    // write. Only an engaged mode ever restores.
     const auto state = LoadMode();
     if (!state.engaged)
     {
@@ -900,9 +738,6 @@ void LatchDevice(const char* aWhere)
         const auto n = ++g_restores;
         if (ShouldLog(n))
         {
-            // With the writer hook attached this should only trigger for
-            // writes that bypass it (e.g. session init). Frequent
-            // occurrences mean a game patch added a new writer path.
             g_sdk->logger->WarnF(g_handle, "[fallback:%s] restored device %u over %u (count=%llu)", aWhere, restore,
                                  device, static_cast<unsigned long long>(n));
         }
@@ -920,14 +755,8 @@ void ProcessInputEvents_Detour(void* aInkSystem, std::uint64_t aArg2, void* aBuf
     g_pieOriginal(aInkSystem, aArg2, aBuffer);
     LatchDevice("frame");
 
-    // The game runs the writer only on input events that change the device,
-    // so a mode set while its pinned device is already in use would wait for
-    // the next change. While disengaged, run it every frame (through the
-    // detour, on the game's own writer thread only) so the device in use
-    // engages right away; otherwise the writer's edge detection makes this a
-    // no-op.
     const auto state = LoadMode();
-    if (!state.engaged && state.mode != StickyMode::Inhibited &&
+    if (g_writerTarget && !state.engaged && state.mode != StickyMode::Inhibited &&
         g_bindingCheck.load(std::memory_order_relaxed) == BindingCheck::Trusted &&
         GetCurrentThreadId() == g_writerThread.load(std::memory_order_relaxed))
     {
@@ -940,13 +769,9 @@ void ProcessInputEvents_Detour(void* aInkSystem, std::uint64_t aArg2, void* aBuf
 }
 
 // ---------------------------------------------------------------------------
-// Script API: runtime mode switching for optional redscript mods. Raw Int32
-// natives, wrapped by the MixedInputFix class and MixedInputFixMode enum in
-// scripts/MixedInputFix.Global.reds (registered with the redscript compilation in
-// Main). Registered even with enabled=0, so dependent scripts still compile -
-// they just refuse every change and report Disabled.
+// Script API
 // ---------------------------------------------------------------------------
-constexpr std::int32_t ScriptModeDisabled = 3; // MixedInputFixMode.Disabled, GetMode() only
+constexpr std::int32_t ScriptModeDisabled = 3;
 
 void Api_SetMode(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, bool* aOut, std::int64_t aRtti)
 {
@@ -954,7 +779,7 @@ void Api_SetMode(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, b
     RED4EXT_UNUSED_PARAMETER(aRtti);
     std::int32_t mode = 0;
     RED4ext::GetParameter(aFrame, &mode);
-    aFrame->code++; // skip ParamEnd
+    aFrame->code++;
 
     const bool valid = mode >= static_cast<std::int32_t>(StickyMode::Inhibited) &&
                        mode <= static_cast<std::int32_t>(StickyMode::KBM);
@@ -978,7 +803,7 @@ void Api_GetMode(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, s
 {
     RED4EXT_UNUSED_PARAMETER(aContext);
     RED4EXT_UNUSED_PARAMETER(aRtti);
-    aFrame->code++; // skip ParamEnd
+    aFrame->code++;
     if (aOut)
     {
         *aOut = g_cfgEnabled ? static_cast<std::int32_t>(LoadMode().mode) : ScriptModeDisabled;
@@ -989,7 +814,7 @@ void Api_ResetMode(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame,
 {
     RED4EXT_UNUSED_PARAMETER(aContext);
     RED4EXT_UNUSED_PARAMETER(aRtti);
-    aFrame->code++; // skip ParamEnd
+    aFrame->code++;
     if (g_cfgEnabled)
     {
         SetMode(g_cfgMode, "reset to ini mode");
@@ -1028,9 +853,6 @@ void RegisterScriptApi()
 // ---------------------------------------------------------------------------
 void* AttachHook(std::uint32_t aHash, void* aDetour, void** aOriginalOut, const char* aName)
 {
-    // No null check on purpose: Resolve() terminates the process with a clear
-    // RED4ext error naming the hash if it is missing from the address library,
-    // so a null target can never reach Attach().
     auto* target = reinterpret_cast<void*>(RED4ext::UniversalRelocBase::Resolve(aHash));
     if (!g_sdk->hooking->Attach(g_handle, target, aDetour, aOriginalOut))
     {
@@ -1051,8 +873,6 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
         g_handle = aHandle;
         g_sdk = aSdk;
 
-        // Own module range (for diag RIP filtering), module dir (config +
-        // diag marker), exe base (for exe-relative diag offsets).
         wchar_t dir[MAX_PATH]{};
         {
             HMODULE self = nullptr;
@@ -1076,7 +896,6 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
 
         LoadConfig(dir);
 
-        // Script API first: it exists in every config (stubs when disabled).
         RED4ext::CRTTISystem::Get()->AddPostRegisterCallback(&RegisterScriptApi);
         {
             wchar_t scripts[MAX_PATH]{};
@@ -1095,11 +914,8 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
                                 VersionStr);
             return true;
         }
-        g_modeState.store(static_cast<std::uint8_t>(g_cfgMode)); // disengaged
+        g_modeState.store(static_cast<std::uint8_t>(g_cfgMode));
 
-        // Select the offset set for this game build. An exact table match is
-        // trusted outright; anything else falls back to the newest known row
-        // and has to prove itself at runtime (see BindingCheck / SampleBinding).
         RED4ext::v1::FileVer gameVer{};
         const bool gameVerKnown = GetGameFileVersion(gameVer);
         char gameVerStr[64];
@@ -1150,8 +966,10 @@ RED4EXT_C_EXPORT bool RED4EXT_CALL Main(RED4ext::v1::PluginHandle aHandle, RED4e
 
         g_inkSystemPtr = reinterpret_cast<void**>(RED4ext::UniversalRelocBase::Resolve(InkSystemInstance_Hash));
 
-        g_writerTarget = AttachHook(DeviceWriter_Hash, reinterpret_cast<void*>(&DeviceWriter_Detour),
-                                    reinterpret_cast<void**>(&g_writerOriginal), "device writer");
+        // Disabled for 2.51: hash 3719303744 is missing from 2.51 address library.
+        // Fallback latch + script hooks handle pinning until the new writer hash is found.
+        // g_writerTarget = AttachHook(DeviceWriter_Hash, reinterpret_cast<void*>(&DeviceWriter_Detour),
+        //                             reinterpret_cast<void**>(&g_writerOriginal), "device writer");
         g_lastKBMTarget = AttachHook(LastUsedKBMThunk_Hash, reinterpret_cast<void*>(&LastUsedKBM_Detour),
                                      reinterpret_cast<void**>(&g_lastKBMOriginal), "PlayerLastUsedKBM");
         g_lastPadTarget = AttachHook(LastUsedPadThunk_Hash, reinterpret_cast<void*>(&LastUsedPad_Detour),
