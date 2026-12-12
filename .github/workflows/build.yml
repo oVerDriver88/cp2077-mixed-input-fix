@@ -1,0 +1,25 @@
+name: Build MixedInputFix
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Compile DLL
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          cl /nologo /std:c++20 /O2 /W3 /EHsc /MD /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I RED4ext.SDK\include /Fobuild\main.obj src\main.cpp /LD /link user32.lib version.lib /OUT:build\MixedInputFix.dll /IMPLIB:build\MixedInputFix.lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixedInputFix-2.51
+          path: build/MixedInputFix.dll
